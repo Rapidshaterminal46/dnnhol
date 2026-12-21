@@ -1,0 +1,273 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-License-Identifier: Apache-2.0
+package com.openexchange.core.infrastructure.persistence;
+
+import com.openexchange.cluster.NodeReadiness;
+import io.aeron.Aeron;
+import io.aeron.DirectBufferVector;
+import io.aeron.cluster.service.ClientSession;
+import io.aeron.cluster.service.Cluster;
+import io.aeron.cluster.service.ClusteredServiceContainer;
+import io.aeron.logbuffer.BufferClaim;
+import org.agrona.DirectBuffer;
+import org.agrona.concurrent.IdleStrategy;
+import org.junit.Test;
+
+import java.lang.reflect.Field;
+import java.util.Collection;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+/** Initial FOLLOWER needs real consensus/application evidence even without a role callback. */
+public class FollowerReadinessTest {
+
+    @Test
+    public void bootTimeFollowerBecomesReadyWithoutOnRoleChange() throws Exception {
+        final CoreClusteredService service = new CoreClusteredService();
+        service.clusterTimeUnit(com.openexchange.core.TestClusterTime.configured());
+        service.bindClusterTime(java.util.concurrent.TimeUnit.MICROSECONDS, "stub cluster"); // a member binds before its first entry
+        final StubCluster cluster = new StubCluster(Cluster.Role.FOLLOWER);
+        inject(service, "cluster", cluster);
+        final NodeReadiness readiness = readinessOf(service);
+        readiness.started();
+        try (ConsensusFixture fixture = new ConsensusFixture()) {
+            inject(service, "consensusReadiness", new com.openexchange.cluster.ConsensusReadiness(
+                    fixture.context, readiness, time -> new com.openexchange.cluster.ConsensusReadiness.LeaderCheckpoint(
+                        fixture.context.leadershipTermIdCounter().get(), 999, fixture.context.commitPositionCounter().get(), time)));
+            long now = System.nanoTime();
+            service.doBackgroundWork(now);
+            assertFalse("role alone must not hide lag", readiness.ready());
+            cluster.applied = 100;
+            service.doBackgroundWork(now + 20_000_000);
+            assertTrue("caught up initial FOLLOWER without callback: " + readiness.describe(), readiness.ready());
+            fixture.context.electionStateCounter().set(io.aeron.cluster.ElectionState.CANVASS.code());
+            service.doBackgroundWork(now + 40_000_000);
+            assertFalse("consensus election wins over stale service role", readiness.ready());
+        }
+    }
+
+    @Test
+    public void candidateObservationMustNotReportReady() throws Exception {
+        final CoreClusteredService service = new CoreClusteredService();
+        service.clusterTimeUnit(com.openexchange.core.TestClusterTime.configured());
+        service.bindClusterTime(java.util.concurrent.TimeUnit.MICROSECONDS, "stub cluster"); // a member binds before its first entry
+        inject(service, "cluster", new StubCluster(Cluster.Role.CANDIDATE));
+        final NodeReadiness readiness = readinessOf(service);
+        readiness.started();
+
+        service.doBackgroundWork(System.nanoTime());
+
+        assertFalse("an election in flight must never report ready; was: "
+                + readiness.describe(), readiness.ready());
+    }
+
+    private static final class ConsensusFixture implements AutoCloseable {
+        final java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("follower-readiness-");
+        final org.agrona.concurrent.status.CountersManager counters = new org.agrona.concurrent.status.CountersManager(
+                new org.agrona.concurrent.UnsafeBuffer(java.nio.ByteBuffer.allocateDirect(8192)),
+                new org.agrona.concurrent.UnsafeBuffer(java.nio.ByteBuffer.allocateDirect(2048)));
+        final io.aeron.cluster.service.ClusterMarkFile mark = new io.aeron.cluster.service.ClusterMarkFile(
+                dir.resolve(io.aeron.cluster.service.ClusterMarkFile.FILENAME).toFile(),
+                io.aeron.cluster.codecs.mark.ClusterComponentType.CONSENSUS_MODULE,
+                io.aeron.cluster.service.ClusterMarkFile.ERROR_BUFFER_MIN_LENGTH,
+                System::currentTimeMillis, 0, 4096);
+        final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context()
+                .clusterMarkFile(mark).clusterClock(new io.aeron.cluster.MillisecondClusterClock())
+                .commitPositionCounter(counter(100)).leadershipTermIdCounter(counter(7))
+                .electionCounter(counter(2))
+                .electionStateCounter(counter(io.aeron.cluster.ElectionState.CLOSED.code()))
+                .moduleStateCounter(counter(io.aeron.cluster.ConsensusModule.State.ACTIVE.code()))
+                .clusterNodeRoleCounter(counter(Cluster.Role.FOLLOWER.code()));
+        ConsensusFixture() throws Exception { mark.updateActivityTimestamp(System.currentTimeMillis()); }
+        private io.aeron.Counter counter(long value) {
+            int id = counters.allocate("readiness test"); counters.setCounterRegistrationId(id, 100 + id);
+            var c = new io.aeron.Counter(counters, id); c.set(value); return c;
+        }
+        public void close() throws Exception {
+            mark.close();
+            try (var paths = java.nio.file.Files.walk(dir)) {
+                for (var p : paths.sorted(java.util.Comparator.reverseOrder()).toList()) { java.nio.file.Files.delete(p); }
+            }
+        }
+    }
+
+    @Test
+    public void idleInsideUnfinishedCallbackCannotPublishAppliedPosition() throws Exception {
+        final CoreClusteredService service = new CoreClusteredService();
+        service.clusterTimeUnit(com.openexchange.core.TestClusterTime.configured());
+        service.bindClusterTime(java.util.concurrent.TimeUnit.MICROSECONDS, "stub cluster"); // a member binds before its first entry
+        final StubCluster cluster = new StubCluster(Cluster.Role.LEADER);
+        cluster.applied = 100; // Aeron sets logPosition before invoking the callback.
+        inject(service, "cluster", cluster);
+        final NodeReadiness readiness = readinessOf(service); readiness.started();
+        try (ConsensusFixture fixture = new ConsensusFixture()) {
+            fixture.context.clusterNodeRoleCounter().set(Cluster.Role.LEADER.code());
+            inject(service, "consensusReadiness", new com.openexchange.cluster.ConsensusReadiness(
+                    fixture.context, readiness, time -> new com.openexchange.cluster.ConsensusReadiness.LeaderCheckpoint(
+                        fixture.context.leadershipTermIdCounter().get(), 999, fixture.context.commitPositionCounter().get(), time)));
+            final int[] reentries = {0};
+            cluster.onIdle = () -> {
+                reentries[0]++;
+                service.doBackgroundWork(System.nanoTime());
+                assertFalse("unfinished callback was advertised as applied: " + readiness.describe(), readiness.ready());
+            };
+            inject(service, "isLeader", true);
+            inject(service, "idleStrategy", cluster.idleStrategy());
+            service.onSessionOpen(null, 0);
+            assertTrue("actual idle reentry is required", reentries[0] > 0);
+            service.doBackgroundWork(System.nanoTime() + 20_000_000);
+            assertTrue("completed callback may establish evidence: " + readiness.describe(), readiness.ready());
+        }
+    }
+
+    /**
+     * The consensus module enters SNAPSHOT while the service samples it: that sample names no leader. The designated
+     * follower still acts on the leader of the last sample before the snapshot, as it does for its readiness.
+     */
+    @Test
+    public void aSampleTakenInsideTheSnapshotDoesNotHideTheLeaderFromTheShadowProducer() throws Exception {
+        final CoreClusteredService service = new CoreClusteredService(SnapshotModeSettings.with(java.util.Map.of(
+                SnapshotModeSettings.Key.SNAPSHOT_MODE, "shadow",
+                SnapshotModeSettings.Key.SHADOW_PRODUCER, "designated-follower")));
+        service.clusterTimeUnit(com.openexchange.core.TestClusterTime.configured());
+        service.bindClusterTime(java.util.concurrent.TimeUnit.MICROSECONDS, "stub cluster"); // a member binds before its first entry
+        final StubCluster cluster = new StubCluster(Cluster.Role.FOLLOWER); // member 1, designated under leader 0
+        cluster.applied = 100;
+        inject(service, "cluster", cluster);
+        inject(service, "leadershipTermId", 7L);
+        final NodeReadiness readiness = readinessOf(service);
+        readiness.started();
+        final Field f = CoreClusteredService.class.getDeclaredField("shadowProducer");
+        f.setAccessible(true);
+        final MemberShadowProducer producer = (MemberShadowProducer) f.get(service);
+        producer.members("0,a:1,a:2,a:3,a:4,a:5|1,b:1,b:2,b:3,b:4,b:5|2,c:1,c:2,c:3,c:4,c:5|");
+        try (ConsensusFixture fixture = new ConsensusFixture()) {
+            final io.aeron.cluster.ConsensusModule.Context context = fixture.context;
+            final boolean[] enterSnapshot = {false};
+            inject(service, "consensusContext", context);
+            inject(service, "consensusReadiness", new com.openexchange.cluster.ConsensusReadiness(context, readiness, time -> {
+                if (enterSnapshot[0]) {
+                    context.moduleStateCounter().set(io.aeron.cluster.ConsensusModule.State.SNAPSHOT.code());
+                }
+                return new com.openexchange.cluster.ConsensusReadiness.LeaderCheckpoint(7, 999, 100, time, 0);
+            }));
+            final long now = System.nanoTime();
+            service.doBackgroundWork(now);
+            assertTrue("precondition: " + readiness.describe(), readiness.ready());
+            enterSnapshot[0] = true;
+            service.doBackgroundWork(now + 20_000_000);
+            assertFalse("precondition: the sample met the change: " + readiness.describe(), readiness.ready());
+
+            // past the leader and the designation; the stub member has no writer to go further
+            org.junit.Assert.assertEquals("skipped:unarmed", producer.onClusterAction(100, true, false, 1, 0L,
+                    TimeUnit.SECONDS.toNanos(10), 1, null, null));
+        }
+    }
+
+    // ==================== helpers ====================
+
+    private static NodeReadiness readinessOf(final CoreClusteredService service) throws Exception {
+        final Field f = CoreClusteredService.class.getDeclaredField("readiness");
+        f.setAccessible(true);
+        return (NodeReadiness) f.get(service);
+    }
+
+    private static void inject(final CoreClusteredService service, final String field,
+                               final Object value) throws Exception {
+        final Field f = CoreClusteredService.class.getDeclaredField(field);
+        f.setAccessible(true);
+        f.set(service, value);
+    }
+
+    /**
+     * Everything a boot-time member's duty cycle touches: {@code role()} and
+     * {@code logPosition()}. The rest is unreachable from doBackgroundWork and
+     * throws so any new dependency fails loudly here instead of passing vacuously.
+     */
+    private static final class StubCluster implements Cluster {
+        private final Role role;
+        private long applied;
+        private Runnable onIdle;
+        private int schedules;
+
+        StubCluster(final Role role) {
+            this.role = role;
+        }
+
+        public Role role() {
+            return role;
+        }
+
+        public long logPosition() {
+            return applied;
+        }
+
+        public int memberId() {
+            return 1;
+        }
+
+        public Aeron aeron() {
+            throw new UnsupportedOperationException();
+        }
+
+        public ClusteredServiceContainer.Context context() {
+            throw new UnsupportedOperationException();
+        }
+
+        public ClientSession getClientSession(final long clusterSessionId) {
+            throw new UnsupportedOperationException();
+        }
+
+        public Collection<ClientSession> clientSessions() {
+            return java.util.List.of();
+        }
+
+        public void forEachClientSession(final Consumer<? super ClientSession> action) {
+            throw new UnsupportedOperationException();
+        }
+
+        public boolean closeClientSession(final long clusterSessionId) {
+            throw new UnsupportedOperationException();
+        }
+
+        public long time() {
+            return 0;
+        }
+
+        public TimeUnit timeUnit() {
+            return TimeUnit.MICROSECONDS;
+        }
+
+        public boolean scheduleTimer(final long correlationId, final long deadline) {
+            return ++schedules > 1;
+        }
+
+        public boolean cancelTimer(final long correlationId) {
+            throw new UnsupportedOperationException();
+        }
+
+        public long offer(final DirectBuffer buffer, final int offset, final int length) {
+            throw new UnsupportedOperationException();
+        }
+
+        public long offer(final DirectBufferVector[] vectors) {
+            throw new UnsupportedOperationException();
+        }
+
+        public long tryClaim(final int length, final BufferClaim bufferClaim) {
+            throw new UnsupportedOperationException();
+        }
+
+        public IdleStrategy idleStrategy() {
+            return new IdleStrategy() {
+                public void idle() { onIdle.run(); }
+                public void idle(int workCount) { if (workCount <= 0) idle(); }
+                public void reset() { }
+                public String alias() { return "reentrant-test"; }
+            };
+        }
+    }
+}

@@ -1,0 +1,371 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-License-Identifier: Apache-2.0
+package com.openexchange.core.infrastructure.persistence;
+
+import com.openexchange.core.determinism.CoreEngineEvent;
+import com.openexchange.core.infrastructure.persistence.FrameMutator.Category;
+import com.openexchange.core.infrastructure.persistence.FrameMutator.Judgement;
+import com.openexchange.core.infrastructure.persistence.FrameMutator.Mutant;
+import org.agrona.concurrent.UnsafeBuffer;
+import org.junit.AfterClass;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+import org.junit.runners.Parameterized.Parameters;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.EnumMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Harness B5 adversarial mode at the frame level. For seeds 1..4 the valid story of {@link CoreFrameStory} is
+ * replayed into a fuzzed replica F and a reference replica R. Before steps of the story, hostile frames derived from the
+ * story's own valid frames ({@link FrameMutator}) are dispatched into F through {@code dispatchTrusted}:
+ * <ul>
+ *   <li>MUST_DROP (truncation at every length, length beyond the buffer, short/oversized blockLength, wrong schemaId or
+ *       version, unknown templateId, group count beyond the frame, short group block, invalid raw enum bytes, also in a
+ *       wider-than-generated block; a wider block or entries with the same values and trailing bytes, which are not the
+ *       layout of the header's version) are judged in a sandbox restored from F's image: a drop counter must move, no
+ *       exception may escape, and the sandbox may change only by the refusal and feed-latch rules of {@link #intoF}; a
+ *       mutant that changed nothing is dispatched into F as well.</li>
+ *   <li>OBSERVED (bit flips in header or body, a templateId swapped to another known one) are judged in a sandbox
+ *       restored from F's image first: no exception may escape; a dropped one is judged as MUST_DROP; an accepted one
+ *       (a different but well-formed command) stays out of F.</li>
+ * </ul>
+ * After the run F must equal R byte for byte (image) and event for event, with {@code applyErrorCount == 0}: malformed
+ * input never partially mutates and never fences a healthy engine. Reject counters are printed per category.
+ */
+@RunWith(Parameterized.class)
+public class AdversarialFrameFuzzTest {
+
+    private static final int FRAMES = 300;
+    private static final int MAX_FINDINGS_SHOWN = 20;
+
+    /** Per category: dispatched, schema, decode, unknownTemplate, unhandled, accepted, keptOut (latched, partly applied or answered), faults, findings. */
+    private static final Map<Category, long[]> TOTAL = new EnumMap<>(Category.class);
+    private static final String[] COLUMNS = {"dispatched", "schemaRej", "decodeRej", "unknownTpl", "unhandledTpl", "accepted",
+        "keptOut", "faults", "findings"};
+
+    /** Seeds 1..4 on the behaviour-4 story (the 66/67/68/76 serve path and the cursor). */
+    @Parameters(name = "seed {0}")
+    public static Collection<Object[]> seeds() {
+        final List<Object[]> out = new ArrayList<>();
+        for (long seed = 1; seed <= 4; seed++) {
+            out.add(new Object[] {seed});
+        }
+        return out;
+    }
+
+    private final long seed;
+    private final Map<Category, long[]> tally = new EnumMap<>(Category.class);
+    private final List<String> findings = new ArrayList<>();
+    private boolean replaced;
+    private int stepIndex;
+
+    public AdversarialFrameFuzzTest(final long seed) {
+        this.seed = seed;
+    }
+
+    /** Belt: 62 mutants have their own tally, the one category-free exemption of the drop count. */
+    private final Map<Category, long[]> tally62 = new EnumMap<>(Category.class);
+
+    private long[] row(final Mutant m) {
+        if (FrameMutator.templateOf(m.original()) == com.openexchange.core.infrastructure.generated.MeJournalTradeBatchDecoder.TEMPLATE_ID) {
+            return tally62.computeIfAbsent(m.category(), k -> new long[COLUMNS.length]);
+        }
+        return row(m.category());
+    }
+
+    private long[] row(final Category c) {
+        return tally.computeIfAbsent(c, k -> new long[COLUMNS.length]);
+    }
+
+    private static long[] counters(final FrameReplica r) {
+        // a version above the recorded wire ceiling is a header drop too, counted on its own counter
+        return new long[] {r.demuxer.schemaRejectCount() + r.demuxer.aboveCeilingDropCount(), r.demuxer.decodeRejectCount(),
+            r.demuxer.unknownTemplateCount(), r.demuxer.unhandledTemplateCount()};
+    }
+
+    /** Adds the counter deltas to the tally row; true when any drop counter moved. */
+    private boolean recordDrops(final long[] row, final long[] before, final long[] after) {
+        boolean dropped = false;
+        for (int k = 0; k < 4; k++) {
+            row[1 + k] += after[k] - before[k];
+            dropped |= after[k] > before[k];
+        }
+        return dropped;
+    }
+
+    private void finding(final Mutant m, final String what) {
+        row(m)[8]++;
+        final int n = Math.min(m.length(), m.buffer().length);
+        findings.add("seed=" + seed + " beforeStep=" + stepIndex + " category=" + m.category() + " template="
+                + FrameMutator.templateOf(m.original()) + " (" + m.note() + ") length=" + m.length() + ": " + what
+                + "\n    hex=" + HexFormat.of().formatHex(m.buffer(), 0, n)
+                + "\n    original=" + HexFormat.of().formatHex(m.original()));
+    }
+
+    private static void dispatch(final FrameReplica r, final Mutant m, final long timestamp) {
+        r.dispatchRaw(new UnsafeBuffer(m.buffer()), 0, m.length(), r.engine.getLogPosition(), timestamp);
+    }
+
+    private static String describe(final Throwable t) {
+        final StackTraceElement[] st = t.getStackTrace();
+        final StringBuilder b = new StringBuilder(t.toString());
+        for (int i = 0; i < Math.min(4, st.length); i++) {
+            b.append(" @ ").append(st[i]);
+        }
+        return b.toString();
+    }
+
+    /**
+     * The MUST_DROP judgement on a behaviour-4 replica, in a sandbox restored from F's image. A decode poison reaches the engine (5.4) and a 62 batch is judged entry by entry (3.5), so the rule is the reviewer's:
+     * no exception; a single-frame template must move a drop counter (a 62 may not, when an earlier entry stopped the batch);
+     * the only events allowed are the refusal and latch events (SettleRejected, AdmissionState, OrderFault FEED_HALT,
+     * FEEDLATCH, and the gate's OrderReject INVALID answer to a refused frame); with the latch slot and GLOBAL's bitmask put back, the image must equal the pre-image, or, when the
+     * cursor moved (a well-formed exactly-next entry of a partly poisoned 62 applied, 3.5), every restore invariant must hold
+     * and every per-asset total must be the pre-image's. A mutant that changes nothing is also dispatched into F; any other
+     * stays out of F (its latch would shut a gate the reference never shuts).
+     */
+    private FrameReplica intoF(final FrameReplica f, final Mutant m, final long timestamp, final boolean countDispatch) {
+        final long[] row = row(m);
+        if (countDispatch) {
+            row[0]++;
+        }
+        final byte[] pre = f.image();
+        final FrameReplica sandbox = FrameReplica.restore(pre);
+        final long[] before = counters(sandbox);
+        try {
+            dispatch(sandbox, m, timestamp);
+        } catch (final Throwable t) {
+            row[7]++;
+            finding(m, "exception escaped dispatch (sandbox): " + describe(t));
+            return f;
+        }
+        final boolean dropped = recordDrops(countDispatch ? row : new long[COLUMNS.length], before, counters(sandbox));
+        final int template = FrameMutator.templateOf(m.original());
+        if (!dropped && template != com.openexchange.core.infrastructure.generated.MeJournalTradeBatchDecoder.TEMPLATE_ID) {
+            row[5]++;
+            finding(m, "a malformed frame was ACCEPTED (no drop counter moved)");
+            return f;
+        }
+        if (sandbox.eventCount() == 0 && Arrays.equals(pre, sandbox.image())) {
+            if (dropped) {
+                final int events = f.eventCount();
+                dispatch(f, m, timestamp);
+                if (f.eventCount() != events || !Arrays.equals(pre, f.image())) {
+                    finding(m, "the sandbox was unchanged but F changed");
+                    replaced = true;
+                    return FrameReplica.restore(pre);
+                }
+            }
+            return f;
+        }
+        final String bad = breach(pre, sandbox);
+        if (bad != null) {
+            finding(m, bad);
+        } else {
+            row[6]++; // latched or partly applied by design (5.4, 3.5): kept out of F
+        }
+        return f;
+    }
+
+    /** The judgement of a sandbox that changed after a malformed frame (see {@link #intoF}); null when it holds. */
+    private static String breach(final byte[] pre, final FrameReplica sandbox) {
+        final FrameReplica preReplica = FrameReplica.restore(pre);
+        final com.openexchange.core.application.engine.feed.FeedState p = preReplica.engine.feed();
+        final com.openexchange.core.application.engine.feed.FeedState q = sandbox.engine.feed();
+        for (final CoreEngineEvent e : sandbox.sink.events()) {
+            final boolean allowed = e instanceof CoreEngineEvent.AdmissionState || e instanceof CoreEngineEvent.FeedLatch
+                    || e instanceof CoreEngineEvent.SettleRejected
+                    || (e instanceof CoreEngineEvent.OrderFault of && of.kind() == com.openexchange.core.domain.OrderFaultKind.FEED_HALT)
+                    // The gate's ORIGIN answer to a refused frame (no user, no order, nothing applied)
+                    || (e instanceof CoreEngineEvent.OrderReject or
+                            && or.reason() == com.openexchange.core.domain.CoreRejectReason.INVALID
+                            && or.userId() == 0L && or.orderId() == 0L);
+            if (!allowed && q.lastAppliedJournalSeq() == p.lastAppliedJournalSeq()) {
+                return "a malformed frame emitted a non-refusal event without applying anything: " + e.render();
+            }
+        }
+        if (q.lastAppliedJournalSeq() < p.lastAppliedJournalSeq()) {
+            return "the cursor moved back";
+        }
+        if (q.lastAppliedJournalSeq() > p.lastAppliedJournalSeq()) {
+            // a well-formed exactly-next entry of a partly poisoned 62 applied (3.5): invariants and conservation must hold
+            try {
+                sandbox.engine.verifyRestoredInvariants();
+            } catch (final IllegalStateException e) {
+                return "a partly applied malformed batch broke an invariant: " + e.getMessage();
+            }
+            for (int asset = 0; asset < com.openexchange.core.domain.Asset.count(); asset++) {
+                if (total(preReplica, asset) != total(sandbox, asset)) {
+                    return "a partly applied malformed batch changed the total of asset " + asset;
+                }
+            }
+            return null;
+        }
+        if (p.slotLatched()) {
+            q.writeLatch(p.latchReason(), p.latchExpectedSeq(), p.latchSeenSeq(), p.latchSkipSeq(), p.latchTradeId(),
+                    p.latchMeEpochSeen(), p.latchBridgeIdentity(), p.latchLogPosition());
+        } else {
+            q.zeroLatch();
+        }
+        // A latch also writes the lane-halt table and the holder set (section 12); put the pre-image's back
+        final org.agrona.ExpandableArrayBuffer halts = new org.agrona.ExpandableArrayBuffer(256);
+        final int haltsLength = p.writeHaltSection(halts, 0);
+        q.readHaltSection(halts, 0, haltsLength, 12);
+        sandbox.engine.gate().setReasons(com.openexchange.core.application.engine.gate.OrderEntryGate.GLOBAL,
+                preReplica.engine.gate().reasons(com.openexchange.core.application.engine.gate.OrderEntryGate.GLOBAL));
+        // a refused feed entry observes the log time (it is a log entry the core judged); put the pre-image's back too
+        sandbox.engine.setLastLogTime(preReplica.engine.getLastLogTime());
+        return Arrays.equals(pre, sandbox.image()) ? null
+                : "a refused or latched malformed frame changed more than the latch slot and the BRIDGE_HALT bit";
+    }
+
+    private static long total(final FrameReplica r, final int asset) {
+        final long[] sum = {0L};
+        r.engine.forEachAccount(a -> sum[0] += a.available(asset) + a.locked(asset));
+        return sum[0];
+    }
+
+    /** OBSERVED: judged in a sandbox restored from F's image; a dropped one is then interleaved into F. */
+    private FrameReplica observed(final FrameReplica f, final Mutant m, final long timestamp) {
+        final long[] row = row(m);
+        row[0]++;
+        final byte[] pre = f.image();
+        final FrameReplica sandbox = FrameReplica.restore(pre);
+        final long[] before = counters(sandbox);
+        try {
+            dispatch(sandbox, m, timestamp);
+        } catch (final Throwable t) {
+            row[7]++;
+            finding(m, "exception escaped dispatch (sandbox): " + describe(t));
+            return f;
+        }
+        if (!recordDrops(row, before, counters(sandbox))) {
+            row[5]++; // a different but well-formed command: kept out of F
+            return f;
+        }
+        return intoF(f, m, timestamp, false); // a dropped flip of the next feed entry may latch by design (5.4)
+    }
+
+    @Test
+    public void malformedFramesAreDroppedAndCountedAndNeverMutateTheReplica() {
+        final long t0 = System.nanoTime();
+        final List<CoreFrameStory.Step> story = CoreFrameStory.build(seed, FRAMES);
+        final List<byte[]> sources = new ArrayList<>();
+        for (final CoreFrameStory.Step s : story) {
+            if (s.kind() == CoreFrameStory.Kind.FRAME) {
+                sources.add(s.bytes());
+            }
+        }
+        sources.addAll(CoreFrameStory.v7FeedFrames()); // 66, 67, 68 and 76 rows of the mutation corpus
+        final Map<Integer, List<byte[]>> byTemplate = new java.util.TreeMap<>();
+        for (final byte[] b : sources) {
+            byTemplate.computeIfAbsent(FrameMutator.templateOf(b), k -> new ArrayList<>()).add(b);
+        }
+        final Random rnd = new Random(seed * 1_000_003L + 17);
+        final FrameMutator mutator = new FrameMutator(rnd);
+        // truncation at every length for three frames (one fixed block, one batch, one two-group config), injected at random steps
+        final Map<Integer, List<byte[]>> truncateBefore = new java.util.TreeMap<>();
+        for (final int template : new int[] {50, 62, 70, 67}) { // 67 adds a v7 grouped frame
+            sources.stream().filter(b -> FrameMutator.templateOf(b) == template).findFirst().ifPresent(b ->
+                    truncateBefore.computeIfAbsent(rnd.nextInt(story.size()), k -> new ArrayList<>()).add(b));
+        }
+        final Category[] drawn = Arrays.stream(Category.values()).filter(c -> c != Category.TRUNCATE)
+                .toArray(Category[]::new);
+        FrameReplica f = new FrameReplica();
+        final FrameReplica reference = new FrameReplica();
+        for (stepIndex = 0; stepIndex < story.size(); stepIndex++) {
+            final CoreFrameStory.Step step = story.get(stepIndex);
+            for (final byte[] b : truncateBefore.getOrDefault(stepIndex, List.of())) {
+                for (final Mutant m : mutator.truncations(b)) {
+                    f = intoF(f, m, step.timestamp(), true);
+                }
+            }
+            if (rnd.nextInt(10) < 8) {
+                for (int k = 0, n = 1 + rnd.nextInt(4); k < n; k++) {
+                    final Category c = drawn[rnd.nextInt(drawn.length)];
+                    // stratified: a template first (uniform over the templates the category applies to), then a frame of it,
+                    // so a rare template (the trade batch, CoreConfig) is mutated as often as CreateOrder
+                    final List<Integer> eligible = new ArrayList<>();
+                    byTemplate.forEach((t, frames) -> {
+                        if (FrameMutator.applicable(c, frames.get(0))) {
+                            eligible.add(t);
+                        }
+                    });
+                    final List<byte[]> pool = byTemplate.get(eligible.get(rnd.nextInt(eligible.size())));
+                    final byte[] src = pool.get(rnd.nextInt(pool.size()));
+                    final Mutant m = mutator.mutate(c, src);
+                    switch (c.judgement) {
+                        case MUST_DROP -> f = intoF(f, m, step.timestamp(), true);
+                        case OBSERVED -> f = observed(f, m, step.timestamp());
+                    }
+                }
+            }
+            f.apply(step);
+            reference.apply(step);
+        }
+        final long ms = (System.nanoTime() - t0) / 1_000_000;
+        print("seed " + seed + " (" + story.size() + " steps, " + ms + " ms)", tally);
+        if (!tally62.isEmpty()) {
+            print("seed " + seed + " 62 mutants (exempt from the drop count, 3.5)", tally62);
+        }
+        synchronized (TOTAL) {
+            tally.forEach((c, r) -> {
+                final long[] t = TOTAL.computeIfAbsent(c, k -> new long[COLUMNS.length]);
+                for (int i = 0; i < r.length; i++) {
+                    t[i] += r[i];
+                }
+            });
+        }
+        assertTrue(findings.size() + " finding(s):\n" + String.join("\n", findings.subList(0, Math.min(MAX_FINDINGS_SHOWN,
+                findings.size()))), findings.isEmpty());
+        assertEquals("a healthy engine is never fenced by malformed input", 0, f.demuxer.applyErrorCount());
+        assertEquals(0, reference.demuxer.applyErrorCount());
+        assertArrayEquals("F (valid + dropped frames) == R (valid frames only), byte for byte", reference.image(), f.image());
+        // belt: the story's verbatim resends never trip the 3.8 duplicate belt, in F or in R
+        assertEquals("no belt mismatch in F", 0L, f.engine.feed().duplicateMismatchCount());
+        assertEquals("no belt mismatch in R", 0L, reference.engine.feed().duplicateMismatchCount());
+        if (!replaced) {
+            assertEquals("F renders exactly R's events", reference.rendered(0), f.rendered(0));
+        }
+        for (final Category c : Category.values()) {
+            // a malformed 62 whose earlier entry stopped the batch is never looked at again (3.5), so it moves no counter;
+            // its mutants live in tally62 and only they are exempt (belt)
+            if (c.judgement == Judgement.MUST_DROP && tally.containsKey(c)) {
+                final long[] r = tally.get(c);
+                assertEquals(c + ": every malformed frame is dropped exactly once", r[0], r[1] + r[2] + r[3] + r[4]);
+            }
+        }
+    }
+
+    private static void print(final String title, final Map<Category, long[]> rows) {
+        final StringBuilder b = new StringBuilder("[FUZZ] ").append(title).append('\n');
+        b.append(String.format("[FUZZ] %-24s", "category"));
+        for (final String c : COLUMNS) {
+            b.append(String.format(" %12s", c));
+        }
+        rows.forEach((c, r) -> {
+            b.append(String.format("%n[FUZZ] %-24s", c));
+            for (final long v : r) {
+                b.append(String.format(" %12d", v));
+            }
+        });
+        System.out.println(b);
+    }
+
+    @AfterClass
+    public static void printTotals() {
+        print("TOTAL seeds 1..4", TOTAL);
+    }
+}

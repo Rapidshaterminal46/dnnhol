@@ -1,0 +1,5 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Cluster time scan allowlist (CoreClusterTimeLiteralScanTest): one 'path:line reason' row per accepted finding, the
+# path relative to the scanned source root. Empty at merge: every duration compared with cluster time goes through
+# com.openexchange.cluster.time.ClusterTime. The same file serves every scanned root (each module's src/main/java), so
+# a row that matches nothing in one root is reported there; keep it empty.

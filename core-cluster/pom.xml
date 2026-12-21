@@ -1,0 +1,277 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.openexchange.core</groupId>
+        <artifactId>core</artifactId>
+        <version>0.1.0-runtime.20260928.r02d.g571248f</version>
+    </parent>
+
+    <artifactId>core-cluster</artifactId>
+    <packaging>jar</packaging>
+    <name>Core Cluster</name>
+    <description>Core (OMS + ledger core): domain money model, deterministic engine, Aeron cluster service</description>
+
+    <properties>
+        <!-- Overridden by the build with the short git sha. See the shade plugin's
+             Build-Sha manifest entry for why this is never guessed. -->
+        <buildSha>unknown</buildSha>
+    </properties>
+
+    <dependencies>
+        <!-- Internal: shared kernel (value objects + SBE codecs) -->
+        <dependency>
+            <groupId>com.openexchange.core</groupId>
+            <artifactId>core-common</artifactId>
+        </dependency>
+
+        <!-- Shared with the matching engine: snapshot bundles, staging archive,
+             watermark-bounded housekeeping. -->
+        <dependency>
+            <groupId>com.openexchange</groupId>
+            <artifactId>cluster-kit</artifactId>
+        </dependency>
+
+        <!-- Aeron (full: cluster node + archive + consensus module) -->
+        <dependency>
+            <groupId>io.aeron</groupId>
+            <artifactId>aeron-all</artifactId>
+        </dependency>
+
+        <!-- LMAX Disruptor for lock-free egress publishing -->
+        <dependency>
+            <groupId>com.lmax</groupId>
+            <artifactId>disruptor</artifactId>
+        </dependency>
+
+        <!-- Testing -->
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- The order load generator's in-JVM Session (the T1 load of the replica and peer-loss rows) and its encoders
+             (the wire golden row). TEST scope; its match-common pin is the frozen bridge's, so it is excluded here. -->
+        <dependency>
+            <groupId>com.openexchange.core</groupId>
+            <artifactId>core-loadgen</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.match</groupId>
+                    <artifactId>match-common</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- Match-common at the schema 4 build, TEST scope only, for the feed harness
+             (reference translator, CoreApplyRunner, T1 tools). The version is explicit (not the root match.version, which
+             core-loadgen reads), and nothing transitive comes with it: the generated codecs need
+             only agrona, which this module already pins. The version string alone is not trusted: the harness and its
+             tests check the schema XML sha256 inside the jar (rule H1). -->
+        <dependency>
+            <groupId>com.match</groupId>
+            <artifactId>match-common</artifactId>
+            <version>${match.journal.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+            </plugin>
+            <!-- Uber JAR for cluster nodes -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <finalName>core-cluster</finalName>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.openexchange.core.Main</mainClass>
+                                    <manifestEntries>
+                                        <!-- Stamped so a bundle can name the binary that
+                                             produced it. A snapshot serialized by one build
+                                             may not deserialize in another, so without this
+                                             an archived bundle is decorative. Pass the short
+                                             git sha as the buildSha property; the default is
+                                             deliberately the literal "unknown" rather than a
+                                             guess, so a bundle without provenance says so
+                                             instead of implying it. -->
+                                        <Build-Sha>${buildSha}</Build-Sha>
+                                    </manifestEntries>
+                                </transformer>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- The PR gate: everything except the long replica process tests (several minutes each: re-genesis matrix,
+             alignment trust after a restart, bootstrap, partial copies, housekeeping, backup window, readiness flap,
+             self-check, the forged member snapshot). CI's nightly job and the release tag build run them; a plain
+             `mvn verify` runs everything. An explicit -Dtest overrides these excludes. The shadow equivalence test
+             runs on the PR gate as its two-toggle variant (the properties below); the nightly job and a tag run the
+             five-toggle default and the 100k variant. The shadow puller story, the leader gate (three members, the
+             leader kill, the 100k variant), the re-bootstrap story and the external-driver pull rows of
+             ShadowRestoreExternalDriverProcessTest and ReplicaExternalDriverProcessTest (-Dcore.pull.external=true) are nightly only.
+             The follower producer: the two-member role story and the capacity and opt-out guard rows run here; the
+             three-member role story (-Dcore.producer.members=3), the other guard rows (-Dcore.producer.guard.nightly=true), the log window rows, the two live producers with the floor-side alarm, the late leader detection drill,
+             the abort on leadership, the crashed-write sweep and the member embedded-driver directory process rows
+             (EmbeddedDriverDirProcessTest; the kit's EmbeddedDriverDirTest covers the check on every PR) are nightly only.
+             The replica under order load (lag, supplier loss, leader loss, replica kill and restart, wipe and pull,
+             re-bootstrap; the external-driver load row of ReplicaExternalDriverProcessTest with -Dcore.lag.external=true)
+             and the load generator smoke (-Dcore.loadgen.smoke=true) are nightly only, and so is the rig's deposit
+             identity row under a leader kill (ShadowClusterRigDepositIdentityTest; the two-member role story above uses
+             the same re-offer on every PR). -->
+        <profile>
+            <id>fast</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <excludes>
+                                <exclude>**/ReplicaAlignmentTrustTest.java</exclude>
+                                <exclude>**/ReplicaReGenesisMatrixTest.java</exclude>
+                                <exclude>**/ReplicaReGenesisStandbyWindowTest.java</exclude>
+                                <exclude>**/ReplicaReGenesisOtherTermTest.java</exclude>
+                                <exclude>**/ReplicaBootstrapTest.java</exclude>
+                                <exclude>**/ReplicaPartialCopyTest.java</exclude>
+                                <exclude>**/ReplicaHousekeepingTest.java</exclude>
+                                <exclude>**/ReplicaBackupWindowTest.java</exclude>
+                                <exclude>**/ReplicaReadyDoesNotFlapTest.java</exclude>
+                                <exclude>**/ReplicaSelfCheckTest.java</exclude>
+                                <exclude>**/OracleMismatchTest.java</exclude>
+                                <exclude>**/ReplicaReBootstrapTest.java</exclude>
+                                <exclude>**/MemberPullInteropTest.java</exclude>
+                                <exclude>**/ShadowPullerClusterTest.java</exclude>
+                                <exclude>**/LeaderDoesNotPullTest.java</exclude>
+                                <exclude>**/ShadowProducerNeverOnLeaderTest.java</exclude>
+                                <exclude>**/ShadowProducerCrashSweepTest.java</exclude>
+                                <exclude>**/FollowerShadowWindowClusterTest.java</exclude>
+                                <exclude>**/DualProducerLiveTest.java</exclude>
+                                <exclude>**/ShadowWitnessStatesTest.java</exclude>
+                                <exclude>**/DesignatedFollowerLateLeaderDetectionTest.java</exclude>
+                                <exclude>**/EmbeddedDriverDirProcessTest.java</exclude>
+                                <exclude>**/ReplicaLagUnderLoadTest.java</exclude>
+                                <exclude>**/SupplierLossUnderLoadTest.java</exclude>
+                                <exclude>**/LeaderLossSupplierPromotionTest.java</exclude>
+                                <exclude>**/ReplicaKillRestartUnderLoadTest.java</exclude>
+                                <exclude>**/ReplicaWipePullBootstrapUnderLoadTest.java</exclude>
+                                <exclude>**/ReBootstrapUnderLoadTest.java</exclude>
+                                <exclude>**/ShadowClusterRigDepositIdentityTest.java</exclude>
+                                <exclude>**/*$*</exclude>
+                            </excludes>
+                            <systemPropertyVariables>
+                                <core.equivalence.aligned>2</core.equivalence.aligned>
+                                <core.equivalence.standby>2</core.equivalence.standby>
+                                <core.equivalence.users>2</core.equivalence.users>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- CI diagnostics (the parent's profile writes each fork's GC and safepoint log to target/jvm-<pid>.log):
+             here each fork also appends "<pid> TAB <test class>" to target/jvm-pids.tsv, so the workflow can pick the
+             logs of the classes that failed, and shortly before the fork timeout prints the class still running and a
+             thread dump (target/fork-timeout-<pid>.txt and the job log). -->
+        <profile>
+            <id>ci-diagnostics</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <properties>
+                                <property>
+                                    <name>listener</name>
+                                    <value>com.openexchange.core.ForkDiagnosticsListener</value>
+                                </property>
+                            </properties>
+                            <systemPropertyVariables>
+                                <core.diagnostics.pids>${project.build.directory}/jvm-pids.tsv</core.diagnostics.pids>
+                                <core.diagnostics.forkTimeoutSeconds>${surefire.fork.timeout.seconds}</core.diagnostics.forkTimeoutSeconds>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- The feed harness jar (test scope, never a runtime artifact). `mvn -pl core-cluster -am
+             -Pfeed-harness -DskipTests package` builds target/core-feed-harness.jar: main + test classes, the test
+             classpath, Main-Class FeedHarnessMain and META-INF/feed-harness.properties. The jar is written by the
+             test-scope FeedHarnessJarBuilder (sorted entries, the commit time on every entry, no build-time values),
+             so its sha256 is a function of the tree it was built from. -->
+        <profile>
+            <id>feed-harness</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>feed-harness-jar</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <executable>java</executable>
+                                    <classpathScope>test</classpathScope>
+                                    <arguments>
+                                        <argument>-classpath</argument>
+                                        <classpath/>
+                                        <argument>com.openexchange.core.feedharness.FeedHarnessJarBuilder</argument>
+                                        <argument>${project.build.directory}/core-feed-harness.jar</argument>
+                                        <argument>${project.basedir}/..</argument>
+                                        <argument>${match.journal.version}</argument>
+                                        <argument>${aeron.version}</argument>
+                                        <argument>${sbe.version}</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

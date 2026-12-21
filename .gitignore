@@ -1,0 +1,9 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+target/
+.idea/
+*.iml
+dependency-reduced-pom.xml
+core-node*/
+core-replica*/
+*.log
+.claude/

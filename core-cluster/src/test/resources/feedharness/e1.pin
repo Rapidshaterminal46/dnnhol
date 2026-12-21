@@ -1,0 +1,4 @@
+# The E1 corpus pin (match test resources mejournal-e1/, captured by MeJournalCorpusCapture, ME journal schema 4 version 2).
+# match_commit is the match commit that holds the capture tool and this corpus (main 738c837).
+match_commit=738c8376e9f1f5597f323bcfa7fe815f5f57b40f
+sums_sha256=683927f314165fec7aad28799f87c7fd8ca6c022ae61d7a35c0a8b468858867c

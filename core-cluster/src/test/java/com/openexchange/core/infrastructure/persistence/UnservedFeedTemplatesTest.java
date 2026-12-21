@@ -1,0 +1,360 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-License-Identifier: Apache-2.0
+package com.openexchange.core.infrastructure.persistence;
+
+import com.openexchange.core.application.engine.CoreEngine;
+import com.openexchange.core.auth.CoreSessionClasses;
+import com.openexchange.cluster.auth.ClusterPrincipal;
+import com.openexchange.core.determinism.CoreEngineEvent;
+import com.openexchange.core.determinism.RecordingCoreSink;
+import com.openexchange.core.determinism.V3Genesis;
+import com.openexchange.core.domain.AdminResult;
+import com.openexchange.core.domain.CoreRejectReason;
+import com.openexchange.core.infrastructure.generated.BoolFlag;
+import com.openexchange.core.infrastructure.generated.ConfigDecision;
+import com.openexchange.core.infrastructure.generated.FeedHaltEncoder;
+import com.openexchange.core.infrastructure.generated.FeedHaltReason;
+import com.openexchange.core.infrastructure.generated.FeedLatchClearEncoder;
+import com.openexchange.core.infrastructure.generated.MeCommandReleaseEncoder;
+import com.openexchange.core.infrastructure.generated.MeEngineConfigEncoder;
+import com.openexchange.core.infrastructure.generated.MessageHeaderEncoder;
+import com.openexchange.core.infrastructure.generated.RegisterSessionEncoder;
+import com.openexchange.core.infrastructure.generated.ReleaseResult;
+import com.openexchange.core.infrastructure.generated.ReleaseScope;
+import com.openexchange.core.infrastructure.generated.SessionClass;
+import org.agrona.ExpandableArrayBuffer;
+import org.agrona.concurrent.UnsafeBuffer;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * FeedHalt 66, MeCommandRelease 67 and MeEngineConfig 68 (BRIDGE, registration
+ * required) and FeedLatchClear 76 (ADMIN), money-schema v7. Before the genesis CoreConfig each passes the frame gate and
+ * the session authority and is then refused unconfigured: no mutation (66, 67 and 68 silently, 76 with the ORIGIN
+ * GATE_CLOSED). Authority failures are the usual ORIGIN OrderReject (66 and 76 echo their correlationId, 67 and 68
+ * carry none). Past the genesis and the ME's FRESH bind they are served: raw ranges are decode rejects, judged by the
+ * frame's own block dimensions.
+ */
+public class UnservedFeedTemplatesTest {
+
+    private static final int HEADER = MessageHeaderEncoder.ENCODED_LENGTH;
+    private static final long TS = 1_000L;
+
+    private static final class Rig {
+        final CoreEngine engine = new CoreEngine(com.openexchange.core.TestClusterTime.US);
+        final RecordingCoreSink sink = new RecordingCoreSink();
+        final CoreSbeDemuxer demuxer = new CoreSbeDemuxer(engine);
+        final UnsafeBuffer buf = new UnsafeBuffer(new byte[2048]);
+        final MessageHeaderEncoder header = new MessageHeaderEncoder();
+        int mark;
+
+        Rig() {
+            engine.setEventSink(sink);
+        }
+
+        /** The behaviour-4 genesis and the ME's FRESH bind at journalSeq 1 (epoch {@link V3Genesis#GENESIS_ID}). */
+        Rig booted() {
+            V3Genesis.boot(engine, TS);
+            markNow();
+            return this;
+        }
+
+        /** Open a session with {@code cls}'s principal and register it with the same class (accepted). */
+        long registered(final long sessionId, final SessionClass cls) {
+            engine.sessions().open(sessionId, ClusterPrincipal.anyUser(CoreSessionClasses.toKit(cls), (int) sessionId).encode());
+            final RegisterSessionEncoder e = new RegisterSessionEncoder().wrapAndApplyHeader(zeroed(), 0, header)
+                    .correlationId(sessionId).sessionClass(cls).readerKind((short) 0).resumable(BoolFlag.TRUE)
+                    .identity(0).sourceEpoch(0);
+            e.channels().clear().acks(true);
+            dispatch(sessionId, HEADER + e.encodedLength());
+            markNow();
+            final CoreEngineEvent.AdminAck ack = (CoreEngineEvent.AdminAck) sink.events().stream()
+                    .filter(ev -> ev instanceof CoreEngineEvent.AdminAck a && a.correlationId() == sessionId)
+                    .findFirst().orElseThrow();
+            assertEquals(AdminResult.ACCEPTED, ack.result());
+            return sessionId;
+        }
+
+        long unregistered(final long sessionId, final SessionClass cls) {
+            engine.sessions().open(sessionId, ClusterPrincipal.anyUser(CoreSessionClasses.toKit(cls), (int) sessionId).encode());
+            return sessionId;
+        }
+
+        UnsafeBuffer zeroed() {
+            buf.setMemory(0, buf.capacity(), (byte) 0);
+            return buf;
+        }
+
+        int feedHalt(final long corr, final int reason) {
+            final FeedHaltEncoder e = new FeedHaltEncoder().wrapAndApplyHeader(zeroed(), 0, header).correlationId(corr)
+                    .reason(FeedHaltReason.GAP).meEpochSeen(1).expectedJournalSeq(5).seenJournalSeq(7).bridgeIdentity(3);
+            buf.putByte(HEADER + FeedHaltEncoder.reasonEncodingOffset(), (byte) reason);
+            return HEADER + e.encodedLength();
+        }
+
+        int release(final int n, final int scope, final int result) {
+            return release(n, scope, result, 2);
+        }
+
+        /** {@code n} entries at {@code journalSeq} of the bound epoch, the last one with the raw scope and result. */
+        int release(final int n, final int scope, final int result, final long journalSeq) {
+            final MeCommandReleaseEncoder e = new MeCommandReleaseEncoder().wrapAndApplyHeader(zeroed(), 0, header)
+                    .egressSeq(journalSeq).journalSeq(journalSeq).meEpoch(V3Genesis.GENESIS_ID).releaseSeq(3).ledgerSize(4)
+                    .ledgerCapacity(5).tombstoneRanges(0);
+            final MeCommandReleaseEncoder.ReleasesEncoder g = e.releasesCount(n);
+            for (int i = 0; i < n; i++) {
+                g.next().commandIdHigh(10 + i).idLowFloor(4).scope(ReleaseScope.UP_TO).result(ReleaseResult.NOOP).removed(0);
+            }
+            if (n > 0) {
+                final int last = HEADER + MeCommandReleaseEncoder.BLOCK_LENGTH + 4
+                        + (n - 1) * MeCommandReleaseEncoder.ReleasesEncoder.sbeBlockLength();
+                buf.putByte(last + MeCommandReleaseEncoder.ReleasesEncoder.scopeEncodingOffset(), (byte) scope);
+                buf.putByte(last + MeCommandReleaseEncoder.ReleasesEncoder.resultEncodingOffset(), (byte) result);
+            }
+            return HEADER + e.encodedLength();
+        }
+
+        int engineConfig(final int decision) {
+            final MeEngineConfigEncoder e = new MeEngineConfigEncoder().wrapAndApplyHeader(zeroed(), 0, header)
+                    .egressSeq(2).journalSeq(2).meEpoch(V3Genesis.GENESIS_ID).configVersion(1).behaviorVersion(1).ledgerCapacity(100_000)
+                    .maxWireVersion(12).decision(ConfigDecision.FRESH);
+            buf.putByte(HEADER + MeEngineConfigEncoder.decisionEncodingOffset(), (byte) decision);
+            return HEADER + e.encodedLength();
+        }
+
+        int latchClear(final long corr, final int reason) {
+            final FeedLatchClearEncoder e = new FeedLatchClearEncoder().wrapAndApplyHeader(zeroed(), 0, header)
+                    .correlationId(corr).haltReason(FeedHaltReason.GAP).journalSeq(0);
+            buf.putByte(HEADER + FeedLatchClearEncoder.haltReasonEncodingOffset(), (byte) reason);
+            return HEADER + e.encodedLength();
+        }
+
+        void dispatch(final long sessionId, final int length) {
+            demuxer.dispatch(sessionId, buf, 0, length, TS);
+        }
+
+        void markNow() {
+            mark = sink.events().size();
+        }
+
+        List<CoreEngineEvent> events() {
+            return new ArrayList<>(sink.events().subList(mark, sink.events().size()));
+        }
+
+        CoreEngineEvent.OrderReject onlyReject() {
+            assertEquals("exactly one event: " + events(), 1, events().size());
+            return (CoreEngineEvent.OrderReject) events().get(0);
+        }
+
+        byte[] snapshot() {
+            final ExpandableArrayBuffer b = new ExpandableArrayBuffer();
+            final int len = BalanceSnapshotCodec.serialize(engine, b);
+            final byte[] out = new byte[len];
+            b.getBytes(0, out);
+            return out;
+        }
+    }
+
+    @Test
+    public void wellFormedFramesFromTheirClassBeforeTheGenesisAreRefusedWithNoMutation() {
+        final Rig r = new Rig();
+        final long bridge = r.registered(10, SessionClass.BRIDGE);
+        final long admin = r.registered(11, SessionClass.ADMIN);
+        final byte[] before = r.snapshot();
+        r.markNow();
+        for (final int reason : new int[] {1, 2, 3, 4, 5}) {
+            r.dispatch(bridge, r.feedHalt(reason, reason));
+        }
+        r.dispatch(bridge, r.release(0, 0, 0));
+        r.dispatch(bridge, r.release(1, 1, 2));
+        r.dispatch(bridge, r.release(48, 0, 1)); // the frozen cap
+        for (final int decision : new int[] {0, 1, 2, 3}) {
+            r.dispatch(bridge, r.engineConfig(decision));
+        }
+        assertEquals("the feed frames are dropped without a reply", List.of(), r.events());
+        for (final int reason : new int[] {1, 2, 3, 4, 5}) {
+            r.dispatch(admin, r.latchClear(reason, reason));
+        }
+        assertEquals(5 + 3 + 4 + 5, r.demuxer.unconfiguredRefusedCount());
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+        assertEquals(0, r.demuxer.decodeRejectCount());
+        assertEquals(0, r.demuxer.applyErrorCount());
+        assertEquals("the five 76 refusals are counted with the refused commands", 5, r.demuxer.unauthorisedCount());
+        assertEquals("each 76 gets the ORIGIN GATE_CLOSED echoing its correlationId", 5, r.events().size());
+        for (int i = 0; i < 5; i++) {
+            final CoreEngineEvent.OrderReject rej = (CoreEngineEvent.OrderReject) r.events().get(i);
+            assertEquals(CoreRejectReason.GATE_CLOSED, rej.reason());
+            assertEquals(76, rej.refTemplateId());
+            assertEquals(i + 1, rej.correlationId());
+        }
+        assertArrayEquals("no mutation", before, r.snapshot());
+    }
+
+    @Test
+    public void aSessionOutsideTheClassGetsUnauthorizedClassWithTheCorrelationIdWhereThereIsOne() {
+        final Rig r = new Rig();
+        final long gateway = r.registered(20, SessionClass.GATEWAY);
+        final long bridge = r.registered(21, SessionClass.BRIDGE);
+        final long admin = r.registered(22, SessionClass.ADMIN);
+
+        r.markNow();
+        r.dispatch(gateway, r.feedHalt(77, 1));
+        CoreEngineEvent.OrderReject rej = r.onlyReject();
+        assertEquals(CoreRejectReason.UNAUTHORIZED_CLASS, rej.reason());
+        assertEquals(66, rej.refTemplateId());
+        assertEquals("66 echoes its correlationId", 77, rej.correlationId());
+
+        r.markNow();
+        r.dispatch(bridge, r.latchClear(78, 1));
+        rej = r.onlyReject();
+        assertEquals(CoreRejectReason.UNAUTHORIZED_CLASS, rej.reason());
+        assertEquals(76, rej.refTemplateId());
+        assertEquals("76 echoes its correlationId", 78, rej.correlationId());
+
+        r.markNow();
+        r.dispatch(admin, r.release(1, 0, 0));
+        rej = r.onlyReject();
+        assertEquals(CoreRejectReason.UNAUTHORIZED_CLASS, rej.reason());
+        assertEquals(67, rej.refTemplateId());
+        assertEquals("67 carries no correlationId", 0, rej.correlationId());
+
+        r.markNow();
+        r.dispatch(gateway, r.engineConfig(0));
+        rej = r.onlyReject();
+        assertEquals(68, rej.refTemplateId());
+        assertEquals("68 carries no correlationId", 0, rej.correlationId());
+
+        assertEquals(4, r.demuxer.unauthorisedCount());
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+    }
+
+    @Test
+    public void anUnregisteredBridgeSessionIsRefusedBeforeTheClassCheck() {
+        final Rig r = new Rig();
+        final long bridge = r.unregistered(30, SessionClass.BRIDGE);
+        r.markNow();
+        r.dispatch(bridge, r.feedHalt(5, 1));
+        CoreEngineEvent.OrderReject rej = r.onlyReject();
+        assertEquals(CoreRejectReason.UNREGISTERED_SESSION, rej.reason());
+        assertEquals(5, rej.correlationId());
+        // each frame is built right before its dispatch: the two share the rig's buffer
+        for (final java.util.function.IntSupplier frame
+                : List.<java.util.function.IntSupplier>of(() -> r.release(1, 0, 0), () -> r.engineConfig(0))) {
+            r.markNow();
+            r.dispatch(bridge, frame.getAsInt());
+            assertEquals(CoreRejectReason.UNREGISTERED_SESSION, r.onlyReject().reason());
+        }
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+    }
+
+    @Test
+    public void releaseGroupAboveTheCapOrPastTheFrameIsAFrameBoundsReject() {
+        final Rig r = new Rig();
+        final long bridge = r.registered(40, SessionClass.BRIDGE);
+        r.markNow();
+        final UnsafeBuffer big = new UnsafeBuffer(new byte[4096]);
+        final MeCommandReleaseEncoder e = new MeCommandReleaseEncoder().wrapAndApplyHeader(big, 0, r.header)
+                .egressSeq(1).journalSeq(2).meEpoch(1).releaseSeq(3).ledgerSize(4).ledgerCapacity(5).tombstoneRanges(0);
+        final MeCommandReleaseEncoder.ReleasesEncoder g = e.releasesCount(49);
+        for (int i = 0; i < 49; i++) {
+            g.next().commandIdHigh(i).idLowFloor(0).scope(ReleaseScope.ORDER).result(ReleaseResult.APPLIED).removed(1);
+        }
+        r.demuxer.dispatch(bridge, big, 0, HEADER + e.encodedLength(), TS);
+        assertEquals("49 entries: above the frozen cap of 48", 1, r.demuxer.decodeRejectCount());
+        // numInGroup past the frame: a 2-entry frame claiming 3
+        final int len = r.release(2, 0, 0);
+        r.buf.putShort(HEADER + MeCommandReleaseEncoder.BLOCK_LENGTH + 2, (short) 3);
+        r.dispatch(bridge, len);
+        assertEquals(2, r.demuxer.decodeRejectCount());
+        // an entry block below the generated one
+        final int len2 = r.release(2, 0, 0);
+        r.buf.putShort(HEADER + MeCommandReleaseEncoder.BLOCK_LENGTH, (short) 21);
+        r.dispatch(bridge, len2);
+        assertEquals(3, r.demuxer.decodeRejectCount());
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+        assertEquals(List.of(), r.events());
+    }
+
+    /**
+     * A 67 re-encoded with a wider root block or wider entries is not this version's layout: it is refused as a frame
+     * shape before any field is read, nothing of it applies (the cursor stays), the feed session gets no answer, and the
+     * canonical frame of the same entry still applies afterwards.
+     */
+    @Test
+    public void wideBlockReleaseFramesAreRefusedAsAFrameShape() {
+        final Rig r = new Rig().booted();
+        final long bridge = r.registered(60, SessionClass.BRIDGE);
+        r.markNow();
+        final int len = r.release(3, 1, 2, 2);
+        final byte[] canonical = new byte[len];
+        r.buf.getBytes(0, canonical);
+        int refused = 0;
+        for (final int[] widths : new int[][] {{16, 8}, {16, 0}, {0, 8}, {1, 0}, {0, 1}}) {
+            final byte[] wide = widen(canonical, widths[0], widths[1]);
+            final UnsafeBuffer w = new UnsafeBuffer(new byte[wide.length + 64]);
+            w.putBytes(0, wide);
+            r.demuxer.dispatch(bridge, w, 0, wide.length, TS);
+            assertEquals("root +" + widths[0] + ", entries +" + widths[1], ++refused, r.demuxer.frameShapeRejectCount());
+            assertEquals("nothing applied", 1L, r.engine.feed().lastAppliedJournalSeq());
+        }
+        assertEquals(List.of(), r.events());
+        r.demuxer.dispatch(bridge, new UnsafeBuffer(canonical), 0, canonical.length, TS);
+        assertEquals("the canonical frame is served", 2L, r.engine.feed().lastAppliedJournalSeq());
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+        assertEquals(0, r.demuxer.applyErrorCount());
+    }
+
+    /** The frame with the root block wider by {@code wRoot} and every group entry wider by {@code w} zero bytes. */
+    private static byte[] widen(final byte[] f, final int wRoot, final int w) {
+        final int block = (f[0] & 0xFF) | (f[1] & 0xFF) << 8;
+        final int groupAt = HEADER + block;
+        final int entry = (f[groupAt] & 0xFF) | (f[groupAt + 1] & 0xFF) << 8;
+        final int count = (f[groupAt + 2] & 0xFF) | (f[groupAt + 3] & 0xFF) << 8;
+        final byte[] out = new byte[HEADER + block + wRoot + 4 + count * (entry + w)];
+        System.arraycopy(f, 0, out, 0, HEADER + block);
+        out[0] = (byte) (block + wRoot);
+        out[1] = (byte) ((block + wRoot) >>> 8);
+        int at = HEADER + block + wRoot;
+        out[at] = (byte) (entry + w);
+        out[at + 1] = (byte) ((entry + w) >>> 8);
+        out[at + 2] = (byte) count;
+        out[at + 3] = (byte) (count >>> 8);
+        at += 4;
+        for (int i = 0; i < count; i++) {
+            System.arraycopy(f, groupAt + 4 + i * entry, out, at, entry);
+            at += entry + w;
+        }
+        return out;
+    }
+
+    @Test
+    public void outOfRangeEnumBytesAreDecodeRejects() {
+        final Rig r = new Rig().booted();
+        final long bridge = r.registered(50, SessionClass.BRIDGE);
+        final long admin = r.registered(51, SessionClass.ADMIN);
+        r.dispatch(bridge, r.feedHalt(1, 0));      // NONE is not a halt
+        r.dispatch(bridge, r.feedHalt(1, 6));
+        r.dispatch(admin, r.latchClear(1, 0));     // nothing to clear
+        r.dispatch(admin, r.latchClear(1, 6));
+        r.dispatch(bridge, r.engineConfig(4));
+        r.dispatch(bridge, r.engineConfig(255));
+        r.dispatch(bridge, r.release(3, 2, 0));    // scope 0..1
+        r.dispatch(bridge, r.release(3, 0, 3));    // result 0..2
+        assertEquals(8, r.demuxer.decodeRejectCount());
+        assertEquals(0, r.demuxer.unhandledTemplateCount());
+        assertEquals(0, r.demuxer.applyErrorCount());
+        assertEquals("nothing applied: the cursor stays at the bind", 1L, r.engine.feed().lastAppliedJournalSeq());
+        for (final CoreEngineEvent ev : r.events()) {
+            // a poisoned feed entry may latch (5.4); nothing else is emitted
+            assertTrue("only refusal and latch events: " + ev.render(), ev instanceof CoreEngineEvent.AdmissionState
+                    || ev instanceof CoreEngineEvent.FeedLatch || (ev instanceof CoreEngineEvent.OrderFault of
+                    && of.kind() == com.openexchange.core.domain.OrderFaultKind.FEED_HALT));
+        }
+    }
+}

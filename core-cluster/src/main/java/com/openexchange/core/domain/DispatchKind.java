@@ -1,0 +1,21 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+// SPDX-License-Identifier: Apache-2.0
+package com.openexchange.core.domain;
+
+/** ME command kind carried by MeDispatch (0..2 equal the ME commandKind). Codes equal the wire values. */
+public enum DispatchKind {
+    CREATE(0),
+    CANCEL(1),
+    AMEND(2),
+    RELEASE_ID(3);
+
+    private final int code;
+
+    DispatchKind(final int code) {
+        this.code = code;
+    }
+
+    public int code() {
+        return code;
+    }
+}
